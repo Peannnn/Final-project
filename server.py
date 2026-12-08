@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import logging
 import os
 import tempfile
 import threading
@@ -11,9 +12,12 @@ from pathlib import Path
 
 import cv2
 from flask import Flask, Response, jsonify, request, send_from_directory
+from dotenv import load_dotenv
+from supabase import create_client
 from ultralytics import YOLO
 
 ROOT = Path(__file__).resolve().parent
+load_dotenv(ROOT / ".env")
 MODEL_NAME = "yolo26n.pt"
 VEHICLES = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
 ALLOWED = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
@@ -30,6 +34,82 @@ state = {
     "active": False, "source": "none", "status": "Ready", "error": "",
     "jpeg": None, "jpeg_seq": 0, "updated_at": None, "events": [],
 }
+
+supabase_url = os.getenv("SUPABASE_URL")
+supabase_key = os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_KEY")
+supabase = create_client(supabase_url, supabase_key) if supabase_url and supabase_key else None
+
+
+def _database_warning(action, exc):
+    logging.warning("Supabase %s failed: %s", action, exc)
+
+
+def save_parking_state():
+    if supabase is None:
+        return
+    with lock:
+        saved = {
+            "id": 1,
+            "capacity": state["capacity"],
+            "occupied": state["occupied"],
+            "entry_direction": state["entry_direction"],
+            "exit_direction": state["exit_direction"],
+            "threshold": state["threshold"],
+            "updated_at": state["updated_at"],
+        }
+    try:
+        supabase.table("parking_state").upsert(saved).execute()
+    except Exception as exc:
+        _database_warning("save", exc)
+
+
+def save_vehicle_event(direction, label, created_at):
+    if supabase is None:
+        return
+    try:
+        supabase.table("vehicle_events").insert({
+            "direction": direction,
+            "label": label,
+            "created_at": created_at,
+        }).execute()
+    except Exception as exc:
+        _database_warning("event insert", exc)
+
+
+def clear_saved_events():
+    if supabase is None:
+        return
+    try:
+        supabase.table("vehicle_events").delete().gte("id", 1).execute()
+    except Exception as exc:
+        _database_warning("event clear", exc)
+
+
+def load_saved_data():
+    if supabase is None:
+        return
+    try:
+        saved_state = supabase.table("parking_state").select("*").eq("id", 1).limit(1).execute().data
+        if saved_state:
+            for key in ("capacity", "occupied", "entry_direction", "exit_direction", "threshold", "updated_at"):
+                if key in saved_state[0]:
+                    state[key] = saved_state[0][key]
+        else:
+            save_parking_state()
+
+        saved_events = supabase.table("vehicle_events").select(
+            "direction,label,created_at"
+        ).order("created_at", desc=True).limit(10).execute().data
+        state["events"] = []
+        for event in saved_events:
+            timestamp = datetime.fromisoformat(event["created_at"].replace("Z", "+00:00")).astimezone()
+            state["events"].append({
+                "direction": event["direction"],
+                "label": event["label"],
+                "time": timestamp.strftime("%I:%M:%S %p").lstrip("0"),
+            })
+    except Exception as exc:
+        _database_warning("load (check that supabase_schema.sql has been run)", exc)
 
 
 def get_detector():
@@ -61,6 +141,8 @@ def count_vehicle(direction, label):
             "time": now.strftime("%I:%M:%S %p").lstrip("0"),
         })
         del state["events"][10:]
+    save_parking_state()
+    save_vehicle_event(direction, label, now.isoformat(timespec="seconds"))
 
 
 def stop_source():
@@ -78,7 +160,8 @@ def start_source(source, kind, name):
     stop_source()
     stop_event = threading.Event()
     with lock:
-        state.update(active=True, source=kind, status="Loading local detector…", error="", jpeg=None, jpeg_seq=0, events=[])
+        # Keep the recent activity log when switching to another camera or video.
+        state.update(active=True, source=kind, status="Loading local detector…", error="", jpeg=None, jpeg_seq=0)
     worker = threading.Thread(
         target=process_source, args=(source, kind, name, stop_event),
         daemon=True, name="parking-detection",
@@ -96,7 +179,10 @@ def process_source(source, kind, name, local_stop):
         if kind == "camera":
             capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
+        if not math.isfinite(fps) or fps <= 0:
+            fps = 30.0
         frame_stride = max(1, min(4, math.ceil(fps / 15.0))) if kind == "video" else 1
+        video_frame_interval = frame_stride / fps if kind == "video" else 0
         with lock:
             state["status"] = "Detecting locally" if kind == "camera" else "Analyzing video locally"
 
@@ -105,6 +191,7 @@ def process_source(source, kind, name, local_stop):
         frame_no = 0
         source_frame_no = 0
         while not local_stop.is_set():
+            frame_started = time.monotonic()
             ok, frame = capture.read()
             if not ok:
                 break
@@ -225,6 +312,10 @@ def process_source(source, kind, name, local_stop):
                 with lock:
                     state["jpeg"] = jpeg.tobytes()
                     state["jpeg_seq"] += 1
+            if kind == "video":
+                remaining = video_frame_interval - (time.monotonic() - frame_started)
+                if remaining > 0:
+                    local_stop.wait(remaining)
 
         with lock:
             if not local_stop.is_set():
@@ -275,6 +366,7 @@ def api_settings():
                 state["threshold"] = max(1, min(100, int(data["threshold"])))
     except (TypeError, ValueError):
         return jsonify(error="Settings must contain valid numbers."), 400
+    save_parking_state()
     return jsonify(public_state())
 
 
@@ -327,6 +419,8 @@ def api_reset():
         state["occupied"] = 0
         state["events"] = []
         state["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    save_parking_state()
+    clear_saved_events()
     return jsonify(public_state())
 
 
@@ -343,6 +437,7 @@ def api_manual():
 def api_clear_events():
     with lock:
         state["events"] = []
+    clear_saved_events()
     return jsonify(ok=True)
 
 
@@ -359,6 +454,9 @@ def video_feed():
             else:
                 time.sleep(0.025)
     return Response(generate(), mimetype="multipart/x-mixed-replace; boundary=frame")
+
+
+load_saved_data()
 
 
 if __name__ == "__main__":
